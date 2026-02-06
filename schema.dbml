@@ -1,0 +1,536 @@
+// ============================================================
+// SYSTÈME D'ÉCHANGE DE PRODUITS CONTRE POINTS
+// Schema DBML — version complète
+// ============================================================
+
+// ---------------------- ENUMS --------------------------------
+
+Enum plan_tier {
+  free
+  solidarity
+  pro
+  engaged_plus
+}
+
+Enum product_pricing_mode {
+  euros_only   [note: 'Vente classique en euros uniquement']
+  points_only  [note: 'Échange contre points uniquement']
+  both         [note: 'Accepte euros ET points — l acheteur choisit']
+}
+
+Enum order_status {
+  REQUESTED                       [note: 'Demande créée, points bloqués']
+  ACCEPTED                        [note: 'Vendeur a accepté, code remise généré']
+  HANDOVER_CONFIRMED_BY_SELLER    [note: 'Vendeur confirme expédition/remise']
+  RECEIPT_CONFIRMED_BY_BUYER      [note: 'Acheteur confirme réception']
+  COMPLETED                       [note: 'Points transférés définitivement']
+  CANCELLED_BY_BUYER              [note: 'Annulé par l acheteur']
+  CANCELLED_BY_SELLER             [note: 'Annulé par le vendeur']
+  EXPIRED                         [note: 'Expiré sans action']
+  DISPUTED                        [note: 'Litige ouvert — points restent bloqués jusqu à résolution']
+}
+
+Enum point_pocket {
+  monthly   [note: 'Points mensuels non cumulables']
+  welcome   [note: 'Points de bienvenue']
+  earned    [note: 'Points gagnés par les ventes']
+}
+
+Enum ledger_entry_type {
+  WELCOME_CREDIT    [note: 'Crédit initial de 15 000 pts']
+  MONTHLY_RESET     [note: 'Remplacement du quota mensuel']
+  BLOCK             [note: 'Séquestre lors d une demande']
+  RELEASE           [note: 'Libération suite à annulation']
+  SPEND             [note: 'Dépense finale (COMPLETED)']
+  EARN              [note: 'Gain suite à une vente']
+  REFUND            [note: 'Remboursement exceptionnel']
+}
+
+// ---------------------- TABLES -------------------------------
+
+// ===== Plans =====
+
+Table plans {
+  id                  int           [pk, increment]
+  tier                plan_tier     [not null, unique, note: 'Identifiant du palier']
+  label               varchar(100)  [not null, note: 'Nom affiché (ex: "Plan Solidarité")']
+  monthly_points_quota int          [not null, note: 'Quota mensuel SET à chaque reset']
+  created_at          timestamp     [not null, default: `now()`]
+  updated_at          timestamp     [not null, default: `now()`]
+
+  Note: '''
+    Grille tarifaire :
+    free          →    500 pts / mois
+    solidarity    →  1 000 pts / mois
+    pro           →  3 000 pts / mois
+    engaged_plus  →  5 000 pts / mois
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (monthly_points_quota >= 0)
+  '''
+}
+
+// ===== Associations =====
+
+Table associations {
+  id                      int           [pk, increment]
+  name                    varchar(255)  [not null]
+  email                   varchar(255)  [not null, unique]
+  plan_id                 int           [not null, ref: > plans.id]
+  next_monthly_reset_at   timestamp     [not null, note: 'Date du prochain reset mensuel']
+  created_at              timestamp     [not null, default: `now()`]
+  updated_at              timestamp     [not null, default: `now()`]
+
+  Note: 'Chaque association dispose d un compte unique avec trois poches de points.'
+}
+
+// ===== Portefeuille de points =====
+
+Table point_wallets {
+  id                      int       [pk, increment]
+  association_id          int       [not null, unique, ref: - associations.id, note: 'Relation 1:1']
+
+  // — Poche Bienvenue —
+  welcome_available       int       [not null, default: 0, note: 'Points de bienvenue disponibles']
+  welcome_blocked         int       [not null, default: 0, note: 'Points de bienvenue en séquestre']
+
+  // — Poche Mensuelle —
+  monthly_available       int       [not null, default: 0, note: 'Points mensuels disponibles']
+  monthly_blocked         int       [not null, default: 0, note: 'Points mensuels en séquestre']
+
+  // — Poche Gagnés —
+  earned_available        int       [not null, default: 0, note: 'Points gagnés disponibles']
+  earned_blocked          int       [not null, default: 0, note: 'Points gagnés en séquestre']
+
+  created_at              timestamp [not null, default: `now()`]
+  updated_at              timestamp [not null, default: `now()`]
+
+  Note: '''
+    Relation 1:1 avec associations.
+    DOIT être créé automatiquement à l inscription de l association
+    (via trigger AFTER INSERT ou logique applicative transactionnelle).
+    Il ne doit JAMAIS exister une association sans wallet.
+
+    Points disponibles = welcome_available + monthly_available + earned_available
+    Points bloqués     = welcome_blocked  + monthly_blocked  + earned_blocked
+    Points TOTAUX      = disponibles + bloqués
+
+    Ordre de débit lors d un blocage : monthly → welcome → earned
+    Ordre de crédit lors d une libération : inverse du débit original
+    (restitution dans les poches d origine via order_point_locks)
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (welcome_available >= 0)
+    CHECK (welcome_blocked  >= 0)
+    CHECK (monthly_available >= 0)
+    CHECK (monthly_blocked  >= 0)
+    CHECK (earned_available  >= 0)
+    CHECK (earned_blocked   >= 0)
+
+    ── Création automatique du wallet (Trigger SQL) ──
+    CREATE TRIGGER trg_create_wallet_on_association_insert
+    AFTER INSERT ON associations
+    FOR EACH ROW
+    BEGIN
+      INSERT INTO point_wallets (
+        association_id,
+        welcome_available,
+        monthly_available
+      ) VALUES (
+        NEW.id,
+        15000,                        -- crédit de bienvenue
+        (SELECT monthly_points_quota   -- quota initial du plan
+         FROM plans WHERE id = NEW.plan_id)
+      );
+
+      -- Écriture dans le ledger : crédit de bienvenue
+      INSERT INTO point_ledger (
+        association_id, entry_type, pocket, amount,
+        balance_available_after, balance_blocked_after, description
+      ) VALUES (
+        NEW.id, 'WELCOME_CREDIT', 'welcome', 15000,
+        15000, 0, 'Crédit de bienvenue à l inscription'
+      );
+
+      -- Écriture dans le ledger : premier quota mensuel
+      INSERT INTO point_ledger (
+        association_id, entry_type, pocket, amount,
+        balance_available_after, balance_blocked_after, description
+      ) VALUES (
+        NEW.id, 'MONTHLY_RESET', 'monthly',
+        (SELECT monthly_points_quota FROM plans WHERE id = NEW.plan_id),
+        (SELECT monthly_points_quota FROM plans WHERE id = NEW.plan_id),
+        0, 'Premier quota mensuel à l inscription'
+      );
+    END;
+
+    OU via logique applicative transactionnelle (BEGIN/COMMIT).
+  '''
+}
+
+// ===== Produits =====
+
+Table products {
+  id                  int                   [pk, increment]
+  association_id      int                   [not null, ref: > associations.id, note: 'Association vendeuse']
+  name                varchar(255)          [not null]
+  description         text
+  price_euros         decimal(10,2)         [not null, note: 'Prix en euros']
+  price_points        int                   [not null, note: 'Prix en points = ROUND(price_euros / 3)']
+  pricing_mode        product_pricing_mode  [not null, default: 'both', note: 'Mode de tarification choisi par le vendeur']
+  accept_euros        boolean               [not null, default: true, note: 'Le produit peut être acheté en euros']
+  accept_points       boolean               [not null, default: true, note: 'Le produit peut être échangé contre points']
+  stock               int                   [not null, default: 0]
+  is_active           boolean               [not null, default: true]
+  created_at          timestamp             [not null, default: `now()`]
+  updated_at          timestamp             [not null, default: `now()`]
+
+  indexes {
+    association_id
+    is_active
+    (association_id, is_active) [name: 'idx_products_asso_active']
+  }
+
+  Note: '''
+    Un produit appartient à une association.
+
+    Modes de tarification :
+      euros_only  → accept_euros = true,  accept_points = false
+      points_only → accept_euros = false, accept_points = true
+      both        → accept_euros = true,  accept_points = true
+
+    pricing_mode est la source de vérité.
+    accept_euros / accept_points sont des colonnes dénormalisées
+    maintenues en sync pour faciliter les requêtes de filtrage
+    (ex: WHERE accept_points = true).
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (price_euros > 0)
+    CHECK (price_points > 0)
+    CHECK (stock >= 0)
+    CHECK (accept_euros OR accept_points)          — au moins un mode actif
+    CHECK (
+      (pricing_mode = euros_only  AND accept_euros = true  AND accept_points = false) OR
+      (pricing_mode = points_only AND accept_euros = false AND accept_points = true)  OR
+      (pricing_mode = both        AND accept_euros = true  AND accept_points = true)
+    )                                               — cohérence mode ↔ booléens
+  '''
+}
+
+// ===== Commandes d échange =====
+
+Table exchange_orders {
+  id                  int             [pk, increment]
+  reference           varchar(30)     [not null, unique, note: 'Référence unique lisible (ex: EXC-20260206-0001)']
+  buyer_id            int             [not null, ref: > associations.id]
+  seller_id           int             [not null, ref: > associations.id]
+  product_id          int             [not null, ref: > products.id]
+  quantity            int             [not null, default: 1]
+  unit_price_points   int             [not null, note: 'Prix unitaire en points au moment de la commande']
+  total_points        int             [not null, note: 'quantity × unit_price_points — montant total séquestré']
+  status              order_status    [not null, default: 'REQUESTED']
+  handover_code       char(6)         [note: 'Code 6 chiffres généré à l acceptation']
+  status_reason       text            [note: 'Motif en cas d annulation ou litige']
+  requested_at        timestamp       [not null, default: `now()`, note: 'Date de la demande (blocage)']
+  accepted_at         timestamp       [note: 'Date d acceptation par le vendeur']
+  handover_at         timestamp       [note: 'Date de confirmation de remise']
+  receipt_at          timestamp       [note: 'Date de confirmation de réception']
+  completed_at        timestamp       [note: 'Date de finalisation (transfert définitif)']
+  cancelled_at        timestamp       [note: 'Date d annulation']
+  expires_at          timestamp       [note: 'Date d expiration automatique']
+  created_at          timestamp       [not null, default: `now()`]
+  updated_at          timestamp       [not null, default: `now()`]
+
+  indexes {
+    buyer_id
+    seller_id
+    status
+    reference
+  }
+
+  Note: '''
+    Workflow principal :
+    REQUESTED → ACCEPTED → HANDOVER_CONFIRMED_BY_SELLER
+              → RECEIPT_CONFIRMED_BY_BUYER → COMPLETED
+
+    Annulation possible à tout moment avant COMPLETED.
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (quantity > 0)
+    CHECK (unit_price_points > 0)
+    CHECK (total_points > 0)
+    CHECK (total_points = quantity * unit_price_points)
+    CHECK (buyer_id != seller_id)                    — impossible d acheter à soi-même
+    CHECK (handover_code ~ '^[0-9]{6}$' OR handover_code IS NULL)
+
+    ── handover_code (6 chiffres) ──
+    • Généré automatiquement au passage en ACCEPTED.
+    • Communiqué au BUYER (ex: par email / notification).
+
+    Étape HANDOVER_CONFIRMED_BY_SELLER :
+      → Le vendeur saisit le handover_code pour confirmer la remise.
+      → Code vérifié côté backend.
+      → Si correct : passage au statut. Si incorrect : erreur 400.
+      → Cela prouve que le buyer a bien communiqué le code au seller
+        lors de la remise physique (preuve de présence / réception).
+
+    Étape RECEIPT_CONFIRMED_BY_BUYER :
+      → Simple confirmation par le buyer (pas de code requis).
+      → Le buyer atteste avoir reçu le produit en bon état.
+
+    Résumé du flux du code :
+      Système → génère code → envoyé au BUYER
+      BUYER → communique le code au SELLER lors de la remise
+      SELLER → saisit le code → système vérifie → HANDOVER_CONFIRMED
+
+    ── Statut DISPUTED ──
+    Déclenché par : le BUYER ou le SELLER ouvre un litige
+    (produit non conforme, non reçu malgré confirmation, etc.).
+
+    Peut survenir depuis : HANDOVER_CONFIRMED_BY_SELLER
+                           ou RECEIPT_CONFIRMED_BY_BUYER.
+    Ne peut PAS survenir depuis REQUESTED ou ACCEPTED
+    (annulation simple suffit à ces étapes).
+
+    Impact sur les points :
+      → Les points restent BLOQUÉS (séquestrés) pendant le litige.
+      → Aucun transfert tant que le litige n est pas résolu.
+
+    Résolution possible :
+      → COMPLETED     : litige résolu en faveur du seller → transfert normal.
+      → CANCELLED_*   : litige résolu en faveur du buyer → RELEASE des points.
+      → Le champ status_reason DOIT être renseigné lors de l ouverture
+        ET de la résolution du litige.
+
+    Transitions DISPUTED :
+      HANDOVER_CONFIRMED_BY_SELLER → DISPUTED → COMPLETED ou CANCELLED_*
+      RECEIPT_CONFIRMED_BY_BUYER   → DISPUTED → COMPLETED ou CANCELLED_*
+
+    ── Matrice complète des transitions autorisées ──
+    À implémenter en logique applicative ou via trigger SQL.
+    Toute transition non listée ici DOIT être rejetée (erreur 400).
+
+    DEPUIS                           VERS (autorisés)
+    ───────────────────────────────  ──────────────────────────────────────
+    REQUESTED                     →  ACCEPTED, CANCELLED_BY_BUYER,
+                                     CANCELLED_BY_SELLER, EXPIRED
+    ACCEPTED                      →  HANDOVER_CONFIRMED_BY_SELLER,
+                                     CANCELLED_BY_BUYER,
+                                     CANCELLED_BY_SELLER, EXPIRED
+    HANDOVER_CONFIRMED_BY_SELLER  →  RECEIPT_CONFIRMED_BY_BUYER,
+                                     DISPUTED, CANCELLED_BY_BUYER,
+                                     CANCELLED_BY_SELLER
+    RECEIPT_CONFIRMED_BY_BUYER    →  COMPLETED, DISPUTED
+    DISPUTED                      →  COMPLETED, CANCELLED_BY_BUYER,
+                                     CANCELLED_BY_SELLER
+    COMPLETED                     →  (terminal — aucune transition)
+    CANCELLED_BY_BUYER            →  (terminal)
+    CANCELLED_BY_SELLER           →  (terminal)
+    EXPIRED                       →  (terminal)
+
+    ── Expiration automatique (CRON Job) ──
+    Un job planifié (quotidien ou horaire selon SLA) doit exécuter :
+
+    UPDATE exchange_orders
+    SET status = 'EXPIRED',
+        cancelled_at = NOW(),
+        status_reason = 'Expiration automatique'
+    WHERE expires_at < NOW()
+      AND status IN ('REQUESTED', 'ACCEPTED');
+
+    Puis pour chaque commande expirée :
+      1. Lire order_point_locks pour connaître la ventilation
+      2. RELEASE : remettre les points dans les poches d origine
+         (monthly_blocked → monthly_available, etc.)
+      3. Écrire les lignes RELEASE dans point_ledger
+
+    Seuls REQUESTED et ACCEPTED peuvent expirer automatiquement.
+    À partir de HANDOVER_CONFIRMED, un litige est plus approprié.
+
+    Alternative (moins fiable) : vérification lazy à la connexion.
+  '''
+}
+
+// ===== Ventilation du blocage par poche =====
+
+Table order_point_locks {
+  id              int           [pk, increment]
+  order_id        int           [not null, ref: > exchange_orders.id]
+  pocket          point_pocket  [not null, note: 'De quelle poche les points ont été prélevés']
+  amount          int           [not null, note: 'Nombre de points bloqués depuis cette poche']
+  created_at      timestamp     [not null, default: `now()`]
+
+  indexes {
+    (order_id, pocket) [unique, note: 'Une seule ligne par poche et par commande']
+  }
+
+  Note: '''
+    Table critique pour la traçabilité.
+    Permet de savoir EXACTEMENT combien de points ont été pris
+    dans chaque poche lors du blocage, afin de pouvoir rembourser
+    dans les bonnes poches en cas d annulation.
+
+    Exemple pour une commande de 800 pts :
+      monthly  → 500  (quota restant)
+      welcome  → 300  (complément)
+      earned   →   0
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (amount > 0)   — toujours positif, c est un montant absolu
+  '''
+}
+
+// ===== Historique des mouvements (Ledger) =====
+
+Table point_ledger {
+  id                  int               [pk, increment]
+  association_id      int               [not null, ref: > associations.id]
+  order_id            int               [ref: > exchange_orders.id, note: 'NULL si pas lié à une commande']
+  entry_type          ledger_entry_type [not null]
+  pocket              point_pocket      [not null, note: 'Poche concernée par le mouvement']
+  amount              int               [not null, note: 'Positif = crédit, Négatif = débit']
+
+  // Soldes APRÈS le mouvement (snapshot)
+  balance_available_after int           [not null, note: 'Solde disponible de la poche APRÈS mouvement']
+  balance_blocked_after   int           [not null, note: 'Solde bloqué de la poche APRÈS mouvement']
+
+  description         varchar(500)      [note: 'Description humaine du mouvement']
+  created_at          timestamp         [not null, default: `now()`]
+
+  indexes {
+    association_id
+    order_id
+    entry_type
+    created_at
+    (association_id, created_at)
+    (association_id, entry_type) [name: 'idx_ledger_asso_type']
+    (association_id, pocket)     [name: 'idx_ledger_asso_pocket']
+  }
+
+  Note: '''
+    Journal immuable de TOUS les mouvements de points.
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (amount != 0)   — un mouvement de 0 pts n a pas de sens
+    CHECK (balance_available_after >= 0)
+    CHECK (balance_blocked_after  >= 0)
+
+    ── Protection APPEND-ONLY (Triggers SQL) ──
+    CREATE TRIGGER trg_prevent_ledger_update
+    BEFORE UPDATE ON point_ledger
+    FOR EACH ROW
+    BEGIN
+      SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'point_ledger est APPEND-ONLY : UPDATE interdit';
+    END;
+
+    CREATE TRIGGER trg_prevent_ledger_delete
+    BEFORE DELETE ON point_ledger
+    FOR EACH ROW
+    BEGIN
+      SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'point_ledger est APPEND-ONLY : DELETE interdit';
+    END;
+
+    Alternative : REVOKE UPDATE, DELETE ON point_ledger FROM app_user;
+
+    ──────────────────────────────────────────────
+    Chaque ligne représente un mouvement atomique sur UNE poche.
+
+    Une opération de blocage sur 2 poches génère 2 lignes.
+    Une annulation génère autant de lignes RELEASE que de lignes BLOCK.
+
+    Types de mouvements :
+    ┌──────────────────┬─────────┬──────────┬───────────────────────────────────────────┐
+    │ entry_type       │ amount  │ pocket   │ Description                               │
+    ├──────────────────┼─────────┼──────────┼───────────────────────────────────────────┤
+    │ WELCOME_CREDIT   │ +15000  │ welcome  │ Crédit initial à l inscription             │
+    │ MONTHLY_RESET    │ ±N      │ monthly  │ Delta = nouveau quota - ancien disponible  │
+    │ BLOCK            │ -N      │ any      │ Séquestre pour commande (1 ligne/poche)    │
+    │ RELEASE          │ +N      │ any      │ Libération (annulation, miroir de BLOCK)   │
+    │ SPEND            │ -N      │ any      │ Dépense définitive (bloqué → disparu)      │
+    │ EARN             │ +N      │ earned   │ Gain reçu d une vente                     │
+    │ REFUND           │ +N      │ any      │ Remboursement exceptionnel                │
+    └──────────────────┴─────────┴──────────┴───────────────────────────────────────────┘
+
+    MONTHLY_RESET — clarification :
+    Le amount est le DELTA (nouveau_quota - ancien_available).
+    On le distingue d un BLOCK ou SPEND uniquement par entry_type.
+    Exemple : ancien = 800, quota = 500 → amount = -300, entry_type = MONTHLY_RESET.
+    Pas de confusion possible : BLOCK/SPEND ont toujours un order_id, pas MONTHLY_RESET.
+  '''
+}
+
+// ===== Journal des resets mensuels =====
+
+Table monthly_reset_log {
+  id                  int       [pk, increment]
+  association_id      int       [not null, ref: > associations.id]
+  plan_id             int       [not null, ref: > plans.id, note: 'Plan au moment du reset']
+  quota_applied       int       [not null, note: 'Quota SET (valeur du plan)']
+  previous_available  int       [not null, note: 'monthly_available AVANT le reset']
+  previous_blocked    int       [not null, note: 'monthly_blocked AVANT le reset (conservés)']
+  new_available       int       [not null, note: 'monthly_available APRÈS le reset = quota_applied']
+  delta               int       [not null, note: 'new_available - previous_available (valeur écrite dans le ledger)']
+  reset_at            timestamp [not null, default: `now()`]
+  next_reset_at       timestamp [not null, note: 'Prochaine échéance calculée']
+
+  indexes {
+    association_id
+    reset_at
+  }
+
+  Note: '''
+    Trace chaque reset mensuel pour audit.
+
+    Règle : les points mensuels sont REMPLACÉS (SET), pas ajoutés.
+    new_available = quota_applied
+
+    Le delta (new_available - previous_available) est écrit dans point_ledger
+    avec entry_type = MONTHLY_RESET. Ce delta peut être positif ou négatif.
+    On le distingue d une dépense normale UNIQUEMENT par le entry_type.
+
+    Exemple :
+      previous_available = 800, quota = 500 → delta = -300 (perte)
+      previous_available = 100, quota = 500 → delta = +400 (recharge)
+
+    RESET MENSUEL AVEC COMMANDES EN COURS :
+    Les monthly_blocked survivent au reset car ils sont liés à des
+    commandes actives dont le séquestre est protégé.
+
+    Exemple : asso a 200 dispo + 800 bloqués, quota = 500
+      1. SET monthly_available = 500 (quota)
+      2. monthly_blocked RESTE à 800 (commandes en cours protégées)
+      3. Total temporaire = 1300 pts mensuels
+      4. Quand commande finalisée → monthly_blocked diminue (SPEND)
+         ou annulée → monthly_blocked diminue (RELEASE)
+      5. Retour progressif vers le quota normal
+
+    Conséquence acceptée : une asso peut temporairement avoir PLUS
+    que son quota mensuel si des commandes étaient en cours au reset.
+    Ce n est PAS un bug — les bloqués sont un engagement antérieur.
+
+    ── CHECK CONSTRAINTS (à implémenter en DDL) ──
+    CHECK (quota_applied >= 0)
+    CHECK (previous_available >= 0)
+    CHECK (previous_blocked >= 0)
+    CHECK (new_available >= 0)
+    CHECK (new_available = quota_applied)
+  '''
+}
+
+// ---------------------- RÉFÉRENCES DOCUMENTÉES ---------------
+
+// Les relations sont déclarées inline ci-dessus. Récapitulatif :
+//
+// associations.plan_id             > plans.id               (N:1)
+// point_wallets.association_id     - associations.id         (1:1)
+// products.association_id          > associations.id         (N:1)
+// exchange_orders.buyer_id         > associations.id         (N:1)
+// exchange_orders.seller_id        > associations.id         (N:1)
+// exchange_orders.product_id       > products.id             (N:1)
+// order_point_locks.order_id       > exchange_orders.id      (N:1)
+// point_ledger.association_id      > associations.id         (N:1)
+// point_ledger.order_id            > exchange_orders.id      (N:1)
+// monthly_reset_log.association_id > associations.id         (N:1)
+// monthly_reset_log.plan_id        > plans.id               (N:1)
